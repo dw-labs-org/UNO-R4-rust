@@ -3,7 +3,10 @@ use ra4m1::CAN0;
 
 use embedded_can::{ExtendedId, Id, StandardId};
 
-use crate::interrupts::{Binding, Handler, clear_interrupt, map_and_enable_interrupt};
+use crate::{
+    can,
+    interrupts::{Binding, Handler, clear_interrupt, map_and_enable_interrupt},
+};
 
 trait Instance {
     fn peripheral() -> *const ra4m1::can0::RegisterBlock;
@@ -25,7 +28,6 @@ impl<I: Instance> Handler for TxHandler<I> {
     unsafe fn on_interrupt(interrupt: ra4m1::Interrupt) {
         // led
         let p = unsafe { ra4m1::Peripherals::steal() };
-        p.PORT1.podr().modify(|_, w| w.bits(1 << 11)); // Set P111 high
         clear_interrupt(interrupt);
         // Get access to can registers
         let can = unsafe { &*I::peripheral() };
@@ -35,14 +37,14 @@ impl<I: Instance> Handler for TxHandler<I> {
         can.msmr.write(|w| w.mbsm()._01());
         // get mailbox
         let mailbox = can.mssr.read().bits() as usize;
+        // Restore msmr state
+        can.msmr.write(|w| unsafe { w.bits(msmr) });
         // check there is one
         if mailbox < 32 {
             // Clear the mailbox status
             can.mctl_tx()[mailbox].write(|w| unsafe { w.bits(0) });
             can.mctl_tx()[mailbox].write(|w| unsafe { w.bits(0) });
         }
-        // Restore msmr state
-        can.msmr.write(|w| unsafe { w.bits(msmr) });
     }
 }
 
@@ -256,14 +258,14 @@ impl Default for MailboxConfig {
 }
 
 impl MailboxConfig {
-    pub fn set_mailbox_receiver(&mut self, index: usize) {
+    pub fn set_mailbox_receiver(&mut self, index: usize, id: Id, use_mask: bool) {
         // Set the mailbox at the given index to receive mode
         if index < 32 {
             self.mailboxes[index] = MailboxMode::Rx(MailboxRxConfig {
                 interrupt: false,
                 one_shot: false,
-                mask_valid: true,                   // Default to valid mask
-                id: Id::Standard(StandardId::ZERO), // Default ID, will be set later
+                mask_valid: use_mask,
+                id,
             });
         }
     }
@@ -275,6 +277,13 @@ impl MailboxConfig {
                 MailboxMode::Tx(config) => config.interrupt = true,
                 MailboxMode::Rx(config) => config.interrupt = true,
             }
+        }
+    }
+
+    pub fn set_mask(&mut self, index: usize, id: Id) {
+        // Set the mask at the given index
+        if index < 8 {
+            self.masks[index] = Mask { id };
         }
     }
 
@@ -627,37 +636,41 @@ impl Can {
     }
 
     pub fn try_receive_frame(&self) -> Option<Frame> {
-        // Check each mailbox for received frames
-        for i in 0..32 {
-            let r = self.reg.mctl_rx()[i].read();
-            // Check if the mailbox has a received frame
-            if r.newdata().bit_is_set() && r.trmreq().bit_is_clear() {
-                // clear register
-                self.reg.mctl_rx()[i].write(|w| unsafe {
-                    w.bits(0) // Clear the mailbox control register
-                });
-                // Read the ID from the mailbox ID register
-                let id = unsafe { mb_id(&self.reg, i).read_volatile() };
-                let id = MailboxId::from_bits(id);
-                // Read the DLC
-                let dlc = unsafe { mb_dl(&self.reg, i).read_volatile() };
-                // Read the data from the mailbox data registers
-                let mut data = [0; 8];
-                let data_ptr = unsafe { mb_d0(&self.reg, i) };
-                for (j, b) in data[..(dlc as usize)].iter_mut().enumerate() {
-                    *b = unsafe { data_ptr.add(j).read_volatile() };
-                }
-                // Go back to ready state
-                self.reg.mctl_rx()[i].write(|w| w.recreq()._1()); // Clear the receive request
-                return Some(Frame {
-                    id,
-                    dlc,
-                    data,
-                    ts: 0, // Timestamp is not used here
-                });
-            }
+        // record msmr state
+        let msmr = self.reg.msmr.read().bits();
+        // search for received frames
+        self.reg.msmr.write(|w| w.mbsm()._00());
+        let mailbox = self.reg.mssr.read().bits() as usize;
+        // restore msmr state
+        self.reg.msmr.write(|w| unsafe { w.bits(msmr) });
+        // Check if the mailbox is valid
+        if mailbox >= 32 {
+            return None; // No valid mailbox found
         }
-        None // No frame received
+        // Get frame from the mailbox
+        // clear register
+        self.reg.mctl_rx()[mailbox].write(|w| unsafe {
+            w.bits(0) // Clear the mailbox control register
+        });
+        // Read the ID from the mailbox ID register
+        let id = unsafe { mb_id(&self.reg, mailbox).read_volatile() };
+        let id = MailboxId::from_bits(id);
+        // Read the DLC
+        let dlc = unsafe { mb_dl(&self.reg, mailbox).read_volatile() };
+        // Read the data from the mailbox data registers
+        let mut data = [0; 8];
+        let data_ptr = unsafe { mb_d0(&self.reg, mailbox) };
+        for (j, b) in data[..(dlc as usize)].iter_mut().enumerate() {
+            *b = unsafe { data_ptr.add(j).read_volatile() };
+        }
+        // Go back to ready state
+        self.reg.mctl_rx()[mailbox].write(|w| w.recreq()._1());
+        return Some(Frame {
+            id,
+            dlc,
+            data,
+            ts: 0, // Timestamp is not used here
+        });
     }
 }
 

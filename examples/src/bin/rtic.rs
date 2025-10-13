@@ -1,7 +1,6 @@
 #![no_std]
 #![no_main]
 
-use embedded_io::Write as _;
 // pick a panicking behavior
 use panic_halt as _;
 
@@ -15,17 +14,18 @@ use panic_halt as _;
 
 mod app {
 
-    static CAN_TICK: AtomicU32 = AtomicU32::new(0);
-
-    use core::sync::atomic::AtomicU32;
-
     use cortex_m::asm::wfi;
+    use embedded_can::{Frame, Id, StandardId};
     use embedded_io::Write as _;
-    use uno_r4_rust::{bind_interrupts, can, uart};
-
-    use rtic_monotonics::{
-        fugit::Duration, rtic_time::embedded_hal::delay::DelayNs, systick::prelude::*,
+    use ra4m1::Interrupt;
+    use uno_r4_rust::{
+        bind_interrupts,
+        can::{self},
+        interrupts::{clear_interrupt, map_and_enable_interrupt},
+        uart,
     };
+
+    use rtic_monotonics::systick::prelude::*;
 
     systick_monotonic!(Mono, 1000);
 
@@ -46,7 +46,7 @@ mod app {
     // Local resources go here
     #[local]
     struct Local {
-        // TODO: Add resources
+        can: can::Can,
     }
 
     #[init]
@@ -63,7 +63,7 @@ mod app {
         let mut tx_buf = [0u8; 64];
         let mut rx_buf = [0u8; 64];
         let uart = uart::Uart::new(p.SCI2, &mut tx_buf, &mut rx_buf, Irq);
-        let (mut tx, rx) = uart.split();
+        let (mut tx, _) = uart.split();
 
         // Enable usb 3.3V to rs232 converter
         p.MSTP.mstpcrb.modify(|_, w| {
@@ -93,6 +93,19 @@ mod app {
 
         can.start();
 
+        // Send a message to indicate CAN is ready
+        can.send_frame(
+            Frame::new(
+                Id::Standard(StandardId::new(0x123).unwrap()),
+                &[0x01, 0x02, 0x03, 0x04],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // configure IEL2 interrupt for CAN
+        map_and_enable_interrupt(Interrupt::IEL2, 0x4D);
+
         // Send a test frame
         // let test_frame = Frame::new(Id::Standard(StandardId::new(0x123).unwrap()), &[0xFF]).unwrap();
         // can.send_frame(test_frame).unwrap();
@@ -108,6 +121,7 @@ mod app {
             },
             Local {
                 // Initialization of local resources go here
+                can,
             },
         )
     }
@@ -121,7 +135,7 @@ mod app {
                 ra4m1::Peripherals::steal().PORT1.podr().write(
                     |w| w.bits(1 << 11), // Set p111 high
                 );
-                // wfi();
+                wfi();
                 ra4m1::Peripherals::steal().PORT1.podr().write(
                     |w| w.bits(0), // Set p111 low
                 );
@@ -133,10 +147,23 @@ mod app {
     async fn task1(cx: task1::Context) {
         let mut tx = cx.shared.uart_tx;
         loop {
-            CAN_TICK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let start = Mono::now();
             tx.lock(|tx| tx.write_all("Task1\n".as_bytes()).unwrap());
             Mono::delay_until(start + 1000.millis()).await;
+        }
+    }
+
+    // Echo CAN frames
+    #[task(binds = IEL2, priority = 2, local = [can])]
+    fn can_echo(cx: can_echo::Context) {
+        let can = cx.local.can;
+        // clear the interrupt flag
+        clear_interrupt(Interrupt::IEL2);
+        // try read frame
+        if let Some(frame) = can.try_receive_frame() {
+            while can.send_frame(frame).is_err() {
+                wfi();
+            }
         }
     }
 }
